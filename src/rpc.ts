@@ -171,12 +171,16 @@ export async function ensureDaemon(): Promise<void> {
   }
 }
 
-async function rpcCall<T>(method: string, params: Record<string, unknown>): Promise<T> {
+async function rpcCall<T>(
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs = RPC_TIMEOUT_MS,
+): Promise<T> {
   const response = await httpRequest(
     'POST',
     '/rpc',
     JSON.stringify({ method, params }),
-    RPC_TIMEOUT_MS,
+    timeoutMs,
   )
   if (response.status !== 200) {
     throw new Error(`Telegram daemon HTTP ${response.status}: ${response.body}`)
@@ -193,6 +197,13 @@ async function rpcCall<T>(method: string, params: Record<string, unknown>): Prom
   return parsed.result as T
 }
 
+export type CallDaemonOptions = {
+  /** Override the socket timeout for slow operations such as media uploads. */
+  timeoutMs?: number
+  /** Set false for non-idempotent calls that must not be replayed. */
+  retry?: boolean
+}
+
 /**
  * Call a method on the shared daemon, starting it if needed. A single daemon
  * owns the TDLib database so any number of OpenCode sessions can share it.
@@ -200,13 +211,14 @@ async function rpcCall<T>(method: string, params: Record<string, unknown>): Prom
 export async function callDaemon<T>(
   method: string,
   params: Record<string, unknown> = {},
+  options: CallDaemonOptions = {},
 ): Promise<T> {
   try {
-    return await rpcCall<T>(method, params)
+    return await rpcCall<T>(method, params, options.timeoutMs)
   } catch (error) {
-    if (!(error instanceof DaemonUnavailableError)) throw error
+    if (options.retry === false || !(error instanceof DaemonUnavailableError)) throw error
     log.warn('Telegram daemon is not reachable, starting it')
     await ensureDaemon()
-    return rpcCall<T>(method, params)
+    return rpcCall<T>(method, params, options.timeoutMs)
   }
 }

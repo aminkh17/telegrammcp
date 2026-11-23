@@ -1,8 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import path from 'node:path'
 import { ChatAccess, discoverChats } from './chats.js'
 import { defaultConfig, getPaths, loadConfig, type Config, type Paths } from './config.js'
+import {
+  MAX_CAPTION_LENGTH,
+  removeStagedUpload,
+  stageUpload,
+  type StagedUpload,
+} from './files.js'
 import { log } from './log.js'
 import {
   getMessage,
@@ -10,6 +17,8 @@ import {
   MAX_MESSAGE_LENGTH,
   MessageFormatter,
   searchMessages,
+  SendUnconfirmedError,
+  sendMediaMessage,
   sendTextMessage,
 } from './messages.js'
 import { daemonSocketPath } from './rpc.js'
@@ -23,18 +32,31 @@ type RuntimeState = {
 }
 
 /** A message waiting for user approval. Only an approved draft can be sent. */
-type SendDraft = {
+type DraftBase = {
   chatId: number
-  text: string
   replyToMessageId?: number
   disableNotification: boolean
   expiresAt: number
 }
 
+type TextDraft = DraftBase & {
+  kind: 'text'
+  text: string
+}
+
+type MediaDraft = DraftBase & {
+  kind: 'photo' | 'document'
+  caption?: string
+  file: StagedUpload
+}
+
+type SendDraft = TextDraft | MediaDraft
+
 const STARTUP_HEALTH_PROBE_MS = 800
 const SHUTDOWN_GRACE_MS = 5_000
 const MAX_REQUEST_BYTES = 1_048_576
 const DRAFT_TTL_MS = 15 * 60_000
+const ORPHAN_UPLOAD_TTL_MS = 60 * 60_000
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -206,17 +228,75 @@ function requiredMessageText(params: Record<string, unknown>): string {
   return text
 }
 
+function optionalCaption(params: Record<string, unknown>): string | undefined {
+  const caption = params.caption
+  if (caption === undefined || caption === null) return undefined
+  if (typeof caption !== 'string') {
+    throw new Error('Parameter "caption" must be a string.')
+  }
+  if (caption.length > MAX_CAPTION_LENGTH) {
+    throw new Error(
+      `Caption is ${caption.length} characters; Telegram allows at most ${MAX_CAPTION_LENGTH}.`,
+    )
+  }
+  return caption.trim() === '' ? undefined : caption
+}
+
 function requireSendingEnabled(config: Config): void {
   if (!config.allowSending) {
-    throw new Error('Sending is disabled. Set "allowSending": true in config.json to enable send_message.')
+    throw new Error(
+      'Sending is disabled. Set "allowSending": true in config.json to enable ' +
+        'send_message, send_photo, and send_document.',
+    )
+  }
+}
+
+function removeDraftFiles(draft: SendDraft): void {
+  if (draft.kind === 'text') return
+  removeStagedUpload(draft.file.stagedDir)
+}
+
+/**
+ * Remove staged uploads that are no longer attached to a live draft: abandoned
+ * sends, expired drafts after a crash, or an upload that never confirmed.
+ */
+function cleanupOrphanedUploads(): void {
+  if (!state) return
+  const outboxDir = state.paths.outboxDirectory
+  const active = new Set<string>()
+  for (const draft of drafts.values()) {
+    if (draft.kind !== 'text') active.add(draft.file.stagedDir)
+  }
+
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(outboxDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+
+  const now = Date.now()
+  for (const entry of entries) {
+    const target = path.join(outboxDir, entry.name)
+    if (active.has(target)) continue
+    try {
+      if (now - fs.statSync(target).mtimeMs <= ORPHAN_UPLOAD_TTL_MS) continue
+      fs.rmSync(target, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup; the next pass or startup will retry.
+    }
   }
 }
 
 function pruneDrafts(): void {
   const now = Date.now()
   for (const [id, draft] of drafts) {
-    if (draft.expiresAt <= now) drafts.delete(id)
+    if (draft.expiresAt <= now) {
+      drafts.delete(id)
+      removeDraftFiles(draft)
+    }
   }
+  cleanupOrphanedUploads()
 }
 
 function hasPendingDrafts(): boolean {
@@ -224,14 +304,34 @@ function hasPendingDrafts(): boolean {
   return drafts.size > 0
 }
 
+function discardDraft(draftId: string): boolean {
+  pruneDrafts()
+  const draft = drafts.get(draftId)
+  if (!draft) return false
+  drafts.delete(draftId)
+  removeDraftFiles(draft)
+  return true
+}
+
 function takeDraft(draftId: string): SendDraft {
   pruneDrafts()
   const draft = drafts.get(draftId)
-  drafts.delete(draftId)
   if (!draft) {
     throw new Error('This message draft expired or was already used. Nothing was sent; prepare it again.')
   }
+  drafts.delete(draftId)
   return draft
+}
+
+/** Remove every staged upload. Only safe once this process owns the daemon socket. */
+function clearOutbox(paths: Paths): void {
+  try {
+    for (const entry of fs.readdirSync(paths.outboxDirectory)) {
+      fs.rmSync(path.join(paths.outboxDirectory, entry), { recursive: true, force: true })
+    }
+  } catch (error) {
+    log.warn('Could not clear the upload outbox:', errorMessage(error))
+  }
 }
 
 // ------------------------------------------------------------------ dispatch
@@ -239,7 +339,7 @@ function takeDraft(draftId: string): SendDraft {
 async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
   await reloadIfNeeded()
 
-  const { config, tg, access } = state
+  const { config, tg, access, paths } = state
 
   switch (method) {
     case 'auth_status':
@@ -316,10 +416,13 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
       )
 
     // Sending is split into prepare -> user approval (in the MCP server) -> send,
-    // so the exact chat and text the user approved are what gets sent.
+    // so the exact chat, text, file, and caption the user approved are what gets sent.
     case 'prepare_send': {
       requireSendingEnabled(config)
-      const text = requiredMessageText(params)
+      const kind = optionalString(params, 'kind') ?? 'text'
+      if (kind !== 'text' && kind !== 'photo' && kind !== 'document') {
+        throw new Error('Parameter "kind" must be "text", "photo", or "document".')
+      }
       const replyToMessageId = optionalNumber(params, 'replyToMessageId', { integer: true, min: 1 })
       const disableNotification = optionalBoolean(params, 'disableNotification') ?? false
       const allowed = await access.resolve(requiredString(params, 'chat'))
@@ -336,37 +439,90 @@ async function dispatch(method: string, params: Record<string, unknown>): Promis
 
       pruneDrafts()
       const draftId = randomUUID()
-      drafts.set(draftId, {
+      const base = {
         chatId: allowed.chatId,
-        text,
         replyToMessageId,
         disableNotification,
         expiresAt: Date.now() + DRAFT_TTL_MS,
-      })
+      }
 
-      return { draftId, chat: allowed.summary, text, replyTo, disableNotification }
+      if (kind === 'text') {
+        const text = requiredMessageText(params)
+        drafts.set(draftId, { ...base, kind, text })
+        return { draftId, kind, chat: allowed.summary, text, replyTo, disableNotification }
+      }
+
+      const caption = optionalCaption(params)
+      const file = stageUpload({
+        filePath: requiredString(params, 'filePath'),
+        kind,
+        draftId,
+        outboxDir: paths.outboxDirectory,
+        maxUploadBytes: config.maxUploadBytes,
+      })
+      drafts.set(draftId, { ...base, kind, caption, file })
+
+      return {
+        draftId,
+        kind,
+        chat: allowed.summary,
+        file: {
+          name: file.name,
+          size: file.size,
+          mimeType: file.mimeType,
+          path: file.originalPath,
+        },
+        caption,
+        replyTo,
+        disableNotification,
+      }
     }
 
     case 'send_message': {
-      requireSendingEnabled(config)
       const draft = takeDraft(requiredString(params, 'draftId'))
+      let keepFiles = false
+      try {
+        requireSendingEnabled(config)
 
-      // Re-check the allowlist in case config.json changed while awaiting approval.
-      await access.ensureLoaded()
-      if (!access.isAllowed(draft.chatId)) {
-        throw new Error('The target chat is no longer in the allowlist. The message was not sent.')
+        // Re-check the allowlist in case config.json changed while awaiting approval.
+        await access.ensureLoaded()
+        if (!access.isAllowed(draft.chatId)) {
+          throw new Error('The target chat is no longer in the allowlist. The message was not sent.')
+        }
+
+        const client = await tg.requireAuthorized()
+        const allowed = await access.resolve(String(draft.chatId))
+        const sent =
+          draft.kind === 'text'
+            ? await sendTextMessage(client, draft)
+            : await sendMediaMessage(client, {
+                chatId: draft.chatId,
+                kind: draft.kind,
+                filePath: draft.file.stagedPath,
+                caption: draft.caption,
+                replyToMessageId: draft.replyToMessageId,
+                disableNotification: draft.disableNotification,
+              })
+
+        const formatter = new MessageFormatter(client, config.tearOffMessageTextAt)
+        log.info(`Sent approved ${draft.kind} message ${sent.id} to chat ${draft.chatId}`)
+        return {
+          sent: true,
+          chat: allowed.summary,
+          message: await formatter.format(sent, allowed.summary),
+        }
+      } catch (error) {
+        // An unconfirmed upload may still be reading the staged file. Leave it
+        // for the orphan cleanup instead of deleting it mid-upload.
+        keepFiles = error instanceof SendUnconfirmedError
+        throw error
+      } finally {
+        if (!keepFiles) removeDraftFiles(draft)
       }
-
-      const client = await tg.requireAuthorized()
-      const allowed = await access.resolve(String(draft.chatId))
-      const sent = await sendTextMessage(client, draft)
-      const formatter = new MessageFormatter(client, config.tearOffMessageTextAt)
-      log.info(`Sent approved message ${sent.id} to chat ${draft.chatId}`)
-      return { sent: true, chat: allowed.summary, message: await formatter.format(sent, allowed.summary) }
     }
 
     case 'discard_draft':
-      return { discarded: drafts.delete(requiredString(params, 'draftId')) }
+      return { discarded: discardDraft(requiredString(params, 'draftId')) }
 
     default:
       throw new Error(`Unknown daemon method "${method}".`)
@@ -425,6 +581,8 @@ async function shutdown(reason: string): Promise<void> {
   } catch (error) {
     log.warn('Error while closing TDLib:', errorMessage(error))
   }
+
+  clearOutbox(state.paths)
 
   process.exit(0)
 }
@@ -628,6 +786,8 @@ async function main(): Promise<void> {
   })
 
   await listen()
+  // We own the socket now, so any files left from a previous daemon are stale.
+  clearOutbox(paths)
   log.info(`Telegram daemon listening on ${daemonSocketPath} (pid ${process.pid})`)
   armIdleTimer()
 }

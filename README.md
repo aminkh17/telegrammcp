@@ -3,11 +3,11 @@
 A local [Model Context Protocol](https://modelcontextprotocol.io) server that connects to your
 personal Telegram account through **TDLib**, Telegram's official client library. It is
 **read-only by default**, limited to an explicit allowlist of chats, with optional
-**approval-gated sending**.
+**approval-gated sending** of text, photos, and documents.
 
 - Every tool resolves its target and rejects anything outside the allowlist.
-- Sending is off unless enabled, and every message requires your explicit approval in an
-  approval prompt. The AI agent cannot approve on your behalf.
+- Sending is off unless enabled, and every message, photo, or document requires your explicit
+  approval in an approval prompt. The AI agent cannot approve on your behalf.
 - No edit, delete, forward, join, leave, or reaction operations exist in the server.
 - The Telegram session, database, and config stay on your machine and are gitignored.
 - One shared daemon owns TDLib, so any number of MCP client sessions can use it at once.
@@ -103,9 +103,11 @@ Use the built entry point as a stdio server:
 | `get_messages` | Read history, oldest first, with pagination |
 | `search_messages` | Search text in one or all allowlisted chats |
 | `get_message` | Fetch one message by id |
-| `send_message` | Send a text message to an allowlisted chat, only after user approval |
+| `send_message` | Send a plain-text message to an allowlisted chat, only after user approval |
+| `send_photo` | Send a local JPEG/PNG/WebP photo, only after user approval |
+| `send_document` | Send a local file as a document, only after user approval |
 
-## Sending messages (approval required)
+## Sending (approval required)
 
 Sending is disabled by default. To enable it, set this in `config.json`:
 
@@ -115,21 +117,33 @@ Sending is disabled by default. To enable it, set this in `config.json`:
 }
 ```
 
-Every `send_message` call then works like this:
+There are three send tools:
 
-1. The server checks that sending is enabled and that the chat is allowlisted, and stores the
-   exact message as a short-lived draft.
+- `send_message` — plain text, up to 4096 characters.
+- `send_photo` — a local JPEG, PNG, or WebP photo, up to 10 MB.
+- `send_document` — any local file, up to `maxUploadBytes` (50 MB by default).
+
+Every send works like this:
+
+1. The server checks that sending is enabled and that the chat is allowlisted, then stores an
+   exact short-lived draft. Text is stored as text. A file is copied into a private per-draft
+   directory under `data/outbox`, so the bytes you approve are the bytes sent even if the
+   original file changes afterwards.
 2. The server asks **you** to approve it through an MCP approval prompt
    ([form elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)).
-   The prompt shows the target chat, any reply target, and the full text.
-3. Only if you turn on **Send this message** and submit is that exact draft sent. Declining,
-   cancelling, or ignoring the prompt for 10 minutes sends nothing.
+   The prompt shows the target chat and reply target, plus either the full text or the file name,
+   size, MIME type, full path, and caption.
+3. Only if you turn on **Send this message**, **Send this photo**, or **Send this file** and submit
+   is that exact draft sent. Declining, cancelling, or ignoring the prompt for 10 minutes sends
+   nothing.
 
 The approval prompt comes from the server, not from the AI, so the agent cannot approve its own
 messages. If your MCP client does not support approval prompts, sending is refused.
 
-Messages are plain text, up to 4096 characters, and can optionally reply to a message in the same
-chat or be sent silently. Sending uses the same allowlist as reading.
+Captions are optional and limited to 1024 characters. Sends can optionally reply to a message in
+the same chat or be sent silently. Sending uses the same allowlist as reading. Photos must be
+JPEG, PNG, or WebP, at most 10 MB (or `maxUploadBytes` if you set it lower). Documents may be any
+type. Albums, voice notes, video, stickers, and polls are not supported.
 
 ## Allowlist
 
@@ -166,10 +180,11 @@ Discovery never returns message contents.
 | `apiId`, `apiHash` | unset | Telegram API credentials from my.telegram.org |
 | `allowedChats` | `[]` | Chats that may be read |
 | `allowChatDiscovery` | `true` | Enable `discover_chats` metadata listing |
-| `allowSending` | `false` | Enable `send_message` (each message still needs approval) |
+| `allowSending` | `false` | Enable `send_message`, `send_photo`, and `send_document` (each send still needs approval) |
 | `defaultMessageLimit` | `30` | Default page size |
 | `maxMessageLimit` | `100` | Upper bound for `limit` parameters |
 | `tearOffMessageTextAt` | `4000` | Max characters per message text |
+| `maxUploadBytes` | `52428800` (50 MB) | Max size for documents, and for photos if lower than 10 MB |
 | `daemonIdleTimeoutSeconds` | `600` | Idle time before the shared daemon exits |
 | `verbosityLevel` | `1` | TDLib log verbosity (stderr) |
 
@@ -192,6 +207,9 @@ detached `dist/daemon.js` that owns TDLib, and all sessions talk to it over `dat
   immediately; changing `apiId`/`apiHash` recreates the TDLib client on the next request.
 - Daemon logs go to `data/daemon.log` (rotated to `data/daemon.log.old` at 5 MB).
 - The socket is created with mode `0600`.
+- Staged uploads live under `data/outbox/<draft>/` (directory mode `0700`, file mode `0600`). They
+  are deleted when a draft is sent, declined, or expires, and the outbox is cleared when the
+  daemon starts.
 
 Useful commands:
 
@@ -208,9 +226,14 @@ pkill -f 'telegrammcp/dist/daemon.js'
 
 ## Security model
 
-- Reads only use TDLib `get*` and `search*` methods. The only write is `sendMessage`.
+- Reads only use TDLib `get*` and `search*` methods. The only writes are `sendMessage` calls for an
+  approved text, photo, or document.
 - The allowlist is enforced before any history, search, or send call.
-- Sending requires `allowSending: true` plus explicit user approval of each exact message.
+- Sending requires `allowSending: true` plus explicit user approval of each exact text, file, and
+  caption. The approval prompt is issued by the server, not by the agent.
+- Local files are staged as private copies. The prompt shows the canonical path, file name, size,
+  and MIME type. The agent can request any file your user can read, so check the path before
+  approving.
 - Chat discovery is metadata-only and can be disabled.
 - All logs go to stderr; stdout is reserved for MCP JSON-RPC.
 - Daemon RPC uses a Unix socket with mode `0600`, so only your user can connect.
@@ -231,14 +254,24 @@ matters, restrict shell access with your MCP client's permission settings.
 - **"Sending is disabled"** — set `"allowSending": true` in `config.json`.
 - **"This MCP client does not support approval prompts"** — use a client that supports MCP form
   elicitation; sending is refused otherwise.
+- **"is not a JPEG, PNG, or WebP image"** — `send_photo` only accepts those formats; use
+  `send_document` for other files.
+- **"the limit is ..."** — photos are capped at 10 MB; documents at `maxUploadBytes`.
+- **"Cannot read ..."** — the path is resolved against the MCP client's working directory. Use an
+  absolute path if the file is elsewhere.
 - **Reboots** — nothing to do. The daemon starts again on the next tool call.
 
 ## Limitations
 
 - Media is described, not downloaded. Message text and captions only.
+- Sending supports one plain-text message, one photo, or one document per call. No albums, voice
+  notes, video, stickers, or polls.
+- Photo dimensions and aspect ratio are validated by Telegram, not locally, so an extreme photo
+  may be rejected after approval.
 - Secret chats and email-only login are not supported.
 - Reading user accounts through unofficial automation is a grey area under Telegram's terms;
-  this server is intentionally read-only and low-volume.
+  this server is intentionally conservative: allowlisted reads and approval-gated, low-volume
+  writes.
 - Each machine or separate `data/` directory needs its own login and daemon.
 
 ## License

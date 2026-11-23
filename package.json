@@ -1,7 +1,7 @@
 {
   "name": "telegram-readonly-mcp",
-  "version": "0.1.0",
-  "description": "Telegram MCP server using TDLib: read allowlisted chats, send only with explicit user approval",
+  "version": "0.2.0",
+  "description": "Telegram MCP server using TDLib: read allowlisted chats, send text, photos, and documents only with explicit user approval",
   "type": "module",
   "bin": {
     "telegram-readonly-mcp": "dist/index.js"

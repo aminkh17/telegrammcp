@@ -24,6 +24,8 @@ const configSchema = z.object({
   defaultMessageLimit: z.number().int().min(1).max(100).default(30),
   maxMessageLimit: z.number().int().min(1).max(100).default(100),
   tearOffMessageTextAt: z.number().int().min(200).max(100_000).default(4000),
+  /** Maximum size for send_document uploads, and the cap for photos if lower than 10 MB. */
+  maxUploadBytes: z.number().int().min(1).max(4_294_967_296).default(50 * 1024 * 1024),
   /** Seconds of inactivity before the shared daemon closes TDLib and exits. */
   daemonIdleTimeoutSeconds: z.number().int().min(60).max(86_400).default(600),
   verbosityLevel: z.number().int().min(0).max(10).default(1),
@@ -40,6 +42,7 @@ export type Paths = {
   dataDir: string
   databaseDirectory: string
   filesDirectory: string
+  outboxDirectory: string
 }
 
 export function getPaths(): Paths {
@@ -55,6 +58,7 @@ export function getPaths(): Paths {
     dataDir,
     databaseDirectory: path.join(dataDir, 'tdlib'),
     filesDirectory: path.join(dataDir, 'files'),
+    outboxDirectory: path.join(dataDir, 'outbox'),
   }
 }
 
@@ -103,5 +107,6 @@ export function loadConfig(): { config: Config; paths: Paths } {
   const config = ensureConfigFile(paths)
   fs.mkdirSync(paths.databaseDirectory, { recursive: true })
   fs.mkdirSync(paths.filesDirectory, { recursive: true })
+  fs.mkdirSync(paths.outboxDirectory, { recursive: true, mode: 0o700 })
   return { config, paths }
 }

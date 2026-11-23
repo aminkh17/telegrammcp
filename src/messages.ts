@@ -2,6 +2,7 @@ import { TDLibError, type Client } from 'tdl'
 import type {
   Chat,
   FormattedText,
+  InputMessageContent$Input,
   Message,
   MessageContent,
   MessageOrigin,
@@ -452,22 +453,30 @@ export async function getMessage(
 /** Telegram's limit for a single text message. */
 export const MAX_MESSAGE_LENGTH = 4096
 
-const SEND_CONFIRM_TIMEOUT_MS = 30_000
+const TEXT_SEND_CONFIRM_TIMEOUT_MS = 30_000
+const MEDIA_SEND_CONFIRM_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * Telegram accepted the send request but did not confirm or reject it within
+ * the timeout. The message may still be uploaded, so callers must not retry.
+ */
+export class SendUnconfirmedError extends Error {}
 
 type SendOutcome = { ok: true; message: Message } | { ok: false; error: string }
 
-export type SendTextOptions = {
+type SendContentOptions = {
   chatId: number
-  text: string
+  content: InputMessageContent$Input
   replyToMessageId?: number
   disableNotification?: boolean
+  timeoutMs: number
 }
 
 /**
- * Send a plain-text message and wait until Telegram confirms or rejects it,
- * so callers never report success for a message that failed to send.
+ * Send one message and wait until Telegram confirms or rejects it, so callers
+ * never report success for a message that failed to send.
  */
-export async function sendTextMessage(client: Client, options: SendTextOptions): Promise<Message> {
+async function sendContentMessage(client: Client, options: SendContentOptions): Promise<Message> {
   const outcomes = new Map<number, SendOutcome>()
   let waiting: { id: number; resolve: (outcome: SendOutcome) => void } | null = null
 
@@ -495,11 +504,7 @@ export async function sendTextMessage(client: Client, options: SendTextOptions):
         options: options.disableNotification
           ? { _: 'messageSendOptions', disable_notification: true }
           : undefined,
-        input_message_content: {
-          _: 'inputMessageText',
-          text: { _: 'formattedText', text: options.text, entities: [] },
-          clear_draft: false,
-        },
+        input_message_content: options.content,
       })
     } catch (error) {
       throw new Error(`Telegram refused to send the message: ${tdErrorMessage(error)}`)
@@ -510,7 +515,7 @@ export async function sendTextMessage(client: Client, options: SendTextOptions):
     const outcome =
       outcomes.get(pending.id) ??
       (await new Promise<SendOutcome | null>((resolve) => {
-        const timer = setTimeout(() => resolve(null), SEND_CONFIRM_TIMEOUT_MS)
+        const timer = setTimeout(() => resolve(null), options.timeoutMs)
         waiting = {
           id: pending.id,
           resolve: (result) => {
@@ -521,7 +526,7 @@ export async function sendTextMessage(client: Client, options: SendTextOptions):
       }))
 
     if (!outcome) {
-      throw new Error(
+      throw new SendUnconfirmedError(
         'Telegram has not confirmed the message yet. It is queued and may still be delivered, ' +
           'so check the chat before sending it again.',
       )
@@ -531,4 +536,73 @@ export async function sendTextMessage(client: Client, options: SendTextOptions):
   } finally {
     client.off('update', listener)
   }
+}
+
+export type SendTextOptions = {
+  chatId: number
+  text: string
+  replyToMessageId?: number
+  disableNotification?: boolean
+}
+
+export async function sendTextMessage(client: Client, options: SendTextOptions): Promise<Message> {
+  return sendContentMessage(client, {
+    chatId: options.chatId,
+    replyToMessageId: options.replyToMessageId,
+    disableNotification: options.disableNotification,
+    timeoutMs: TEXT_SEND_CONFIRM_TIMEOUT_MS,
+    content: {
+      _: 'inputMessageText',
+      text: { _: 'formattedText', text: options.text, entities: [] },
+      clear_draft: false,
+    },
+  })
+}
+
+export type SendMediaOptions = {
+  chatId: number
+  kind: 'photo' | 'document'
+  filePath: string
+  caption?: string
+  replyToMessageId?: number
+  disableNotification?: boolean
+}
+
+export async function sendMediaMessage(client: Client, options: SendMediaOptions): Promise<Message> {
+  const caption =
+    options.caption && options.caption.trim() !== ''
+      ? { _: 'formattedText' as const, text: options.caption, entities: [] }
+      : undefined
+
+  const content: InputMessageContent$Input =
+    options.kind === 'photo'
+      ? {
+          _: 'inputMessagePhoto',
+          photo: {
+            _: 'inputPhoto',
+            photo: { _: 'inputFileLocal', path: options.filePath },
+            width: 0,
+            height: 0,
+          },
+          caption,
+          show_caption_above_media: false,
+          has_spoiler: false,
+        }
+      : {
+          _: 'inputMessageDocument',
+          document: {
+            _: 'inputDocument',
+            document: { _: 'inputFileLocal', path: options.filePath },
+            disable_content_type_detection: false,
+          },
+          caption,
+        }
+
+  return sendContentMessage(client, {
+    chatId: options.chatId,
+    content,
+    replyToMessageId: options.replyToMessageId,
+    disableNotification: options.disableNotification,
+    timeoutMs: MEDIA_SEND_CONFIRM_TIMEOUT_MS,
+  })
 }
