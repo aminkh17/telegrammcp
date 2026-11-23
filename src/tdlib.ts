@@ -131,7 +131,7 @@ export class TelegramClient {
         system_language_code: 'en',
         device_model: 'OpenCode Telegram MCP',
         system_version: `${process.platform} ${process.arch}`,
-        application_version: '0.1.0',
+        application_version: '0.2.0',
       },
     })
 

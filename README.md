@@ -209,7 +209,7 @@ detached `dist/daemon.js` that owns TDLib, and all sessions talk to it over `dat
 - The socket is created with mode `0600`.
 - Staged uploads live under `data/outbox/<draft>/` (directory mode `0700`, file mode `0600`). They
   are deleted when a draft is sent, declined, or expires, and the outbox is cleared when the
-  daemon starts.
+  daemon starts or stops. Leftovers from a crash are cleaned up after one hour.
 
 Useful commands:
 

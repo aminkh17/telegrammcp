@@ -547,7 +547,7 @@ async function main(): Promise<void> {
 
   const transport = new StdioServerTransport()
   await server.connect(transport)
-  log.info('Telegram read-only MCP proxy is listening on stdio')
+  log.info('Telegram MCP proxy is listening on stdio')
 }
 
 main().catch((error) => {
