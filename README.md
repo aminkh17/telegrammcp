@@ -5,6 +5,8 @@ personal Telegram account through **TDLib**, Telegram's official client library.
 **read-only by default**, limited to an explicit allowlist of chats, with optional
 **approval-gated sending** of text, photos, and documents.
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/aminkh17-telegrammcp-105gdr?v=21a29aa244bc90d2e02926b1064290ff)](https://m8ven.ai/mcp/aminkh17-telegrammcp-105gdr?s=readme)
+
 - Every tool resolves its target and rejects anything outside the allowlist.
 - Sending is off unless enabled, and every message, photo, or document requires your explicit
   approval in an approval prompt. The AI agent cannot approve on your behalf.
